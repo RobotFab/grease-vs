@@ -28,6 +28,7 @@ import {
   findNode,
   installBridge,
   installSkill,
+  removeV1Entries,
   type AgentRow,
   type SkillInstallResult,
 } from "../server/lib/agents.mjs";
@@ -156,6 +157,13 @@ export function installGrease(
     if (bridge !== "current") output.appendLine(`[Grease] Bridge ${bridge}: ~/.grease/bin/grease-mcp.mjs`);
   } catch (e) {
     output.appendLine(`[Grease] Bridge not copied: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  try {
+    for (const file of removeV1Entries()) {
+      output.appendLine(`[Grease] Removed the out-of-date "arduino-grease" entry (Grease 1.0.13) from ${file}; a .grease-backup copy is beside it.`);
+    }
+  } catch (e) {
+    output.appendLine(`[Grease] Old "arduino-grease" entries not checked: ${e instanceof Error ? e.message : String(e)}`);
   }
   let skills: SkillInstallResult[] = [];
   if (!skill) return { skills };

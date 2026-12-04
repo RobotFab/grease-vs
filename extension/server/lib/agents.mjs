@@ -559,6 +559,64 @@ function writeCodexEntry(file, cmd) {
   atomicWrite(file, (body ? `${body}\n\n` : "") + tomlBlock(cmd));
 }
 
+/**
+ * Every file 1.0.13 wrote its "arduino-grease" HTTP entry into, on each start,
+ * whether or not the Developer used that agent.
+ */
+function v1EntryFiles() {
+  const files = [
+    path.join(HOME, ".claude", "settings.json"),
+    path.join(HOME, ".cursor", "mcp.json"),
+    path.join(HOME, ".codeium", "windsurf", "mcp_config.json"),
+  ];
+  if (IS_MAC) files.push(path.join(HOME, "Library", "Application Support", "Claude", "claude_desktop_config.json"));
+  if (IS_WIN && process.env.APPDATA) files.push(path.join(process.env.APPDATA, "Claude", "claude_desktop_config.json"));
+  return files;
+}
+
+/** The entry exactly as 1.0.13 wrote it: AI Tether's URL on loopback, with a key. */
+function isV1Entry(entry) {
+  return (
+    !!entry &&
+    typeof entry === "object" &&
+    typeof entry.url === "string" &&
+    /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(entry.url) &&
+    !!entry.headers &&
+    typeof entry.headers === "object" &&
+    "x-grease-auth" in entry.headers
+  );
+}
+
+/**
+ * Remove 1.0.13's "arduino-grease" entries. Their key is out of date, so an
+ * agent that reads one gets no tools, and its requests used to keep an
+ * unreachable AI Tether alive. A file that does not parse is left alone; each
+ * file is backed up once. Returns the files changed.
+ */
+export function removeV1Entries() {
+  const changed = [];
+  for (const file of v1EntryFiles()) {
+    const text = readText(file);
+    if (text === null || !text.includes('"arduino-grease"')) continue;
+    let cfg;
+    try {
+      cfg = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!isV1Entry(cfg?.mcpServers?.["arduino-grease"])) continue;
+    delete cfg.mcpServers["arduino-grease"];
+    try {
+      backupOnce(file);
+      atomicWrite(file, JSON.stringify(cfg, null, 2) + "\n", fs.statSync(file).mode & 0o777);
+      changed.push(file);
+    } catch {
+      /* read-only file: leave it */
+    }
+  }
+  return changed;
+}
+
 /** Add or replace mcpServers.grease. A file that does not parse is never rewritten. */
 function writeJsonEntry(file, cmd) {
   const text = readText(file);

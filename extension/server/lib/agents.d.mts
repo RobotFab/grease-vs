@@ -44,6 +44,7 @@ export function skillStatus(skillText: string): (SkillTarget & { state: SkillSta
 export function installSkill(skillText: string, opts?: { force?: boolean }): SkillInstallResult[];
 export function removeSkill(): { file: string; action: "removed" | "kept-edited" | "error"; error?: string }[];
 export function installBridge(bridgeText: string, serverText: string): "current" | "installed" | "updated";
+export function removeV1Entries(): string[];
 export function findNode(): string | null;
 export function bridgeCommand(opts?: { editorNode?: string }): BridgeCommand | null;
 export function findClaudeCli(): string | null;

@@ -35,11 +35,14 @@ import { SerialManager } from "./lib/serialManager.mjs";
 import { probeChip, mcuOfChip, mcuOfFqbn } from "./lib/espProbe.mjs";
 import { SKILL_TEXT } from "./lib/skill.mjs";
 import { SUPPORTED_CORES, supportedCore } from "./lib/supported.mjs";
+import { decideTargetPost, detectPick } from "./lib/targetRules.mjs";
 
 /* global GREASE_VERSION, GREASE_BUILD */
 const VERSION = typeof GREASE_VERSION === "string" ? GREASE_VERSION : "dev";
 /** Build time (ms) stamped by scripts/build.mjs: a newer build takes over from an older AI Tether. */
 const BUILD = typeof GREASE_BUILD === "string" ? GREASE_BUILD : "0";
+/** This run of AI Tether. /state reports it, so an editor sees a restart (a new one has no target) and gives it its target. */
+const BOOT_ID = `${process.pid}-${Date.now()}`;
 // One AI Tether per computer (ADR 0008): try this port first, then the next
 // ones up when another program holds it. The port in use is PORT.
 const FIRST_PORT = Number(process.env.MCP_PORT || process.env.PORT || "3333");
@@ -97,6 +100,7 @@ function keyOk(provided) {
 /** Written once AI Tether holds its port. The bridge and the extension read port + key from here (ADR 0007). */
 function writeAuthStore() {
   try {
+    fs.mkdirSync(_greaseExtDir, { recursive: true });
     const tmp = `${_authStore}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ key: AUTH_KEY, port: PORT, pid: process.pid, updatedAt: new Date().toISOString() }), { mode: 0o600 });
     fs.renameSync(tmp, _authStore);
@@ -112,8 +116,10 @@ function writeAuthStore() {
 const state = {
   target: /** @type {{ port: string|null, fqbn: string|null }} */ ({ port: null, fqbn: null }),
   // Who set the target last. An agent's or the Developer's choice wins over
-  // an automatic pick (any editor window's, or detectBoards') until someone
-  // chooses again or the board is unplugged.
+  // an automatic pick (any editor window's, or detectBoards') while it names
+  // a board, until someone chooses again or the board is unplugged. A choice
+  // with no FQBN, or on a port that is not a USB board (macOS's Bluetooth
+  // port), gives way: lib/targetRules.mjs.
   targetBy: /** @type {"extension"|"developer"|"agent"} */ ("extension"),
   targetVersion: 0,
   sketchPath: SKETCHBOOK_DIR,
@@ -184,8 +190,12 @@ async function checkTargetChip(boards) {
 }
 
 function setTarget(port, fqbn, by) {
-  state.target.port = port ?? null;
-  state.target.fqbn = fqbn ?? null;
+  port = port ?? null;
+  fqbn = fqbn ?? null;
+  // The same target again is no change: editor windows follow targetVersion.
+  if (state.target.port === port && state.target.fqbn === fqbn && state.targetBy === by) return;
+  state.target.port = port;
+  state.target.fqbn = fqbn;
   state.targetBy = by;
   state.targetVersion++;
 }
@@ -357,14 +367,23 @@ function buildMcpServer() {
       }
       if (!result.success) return asTextResult({ ...explainCliFailure(result), target: state.target });
       const boards = await summarizeBoards(result.boardsJson, { busy: portBusy });
+      // No editor may be open (ADR 0008): with exactly one board plugged in,
+      // a chosen FQBN with no board behind its port takes the board's port,
+      // and a target that names no board becomes that board when its core is
+      // installed and its FQBN is certain (lib/targetRules.mjs).
+      const nonUsbPorts = new Set(
+        (result.boardsJson?.detected_ports ?? [])
+          .filter((d) => typeof d?.port?.address === "string" && !d.port.properties?.vid)
+          .map((d) => d.port.address),
+      );
+      const usbBoards = boards.map((b) => ({
+        port: b.port,
+        fqbn: b.fqbn,
+        sure: !!b.fqbn && b.coreInstalled === true && !b.next?.startsWith("Ask"),
+      }));
+      const pick = detectPick(state.target, state.targetBy, usbBoards, nonUsbPorts);
+      if (pick) setTarget(pick.port, pick.fqbn, pick.by);
       const fix = await checkTargetChip(boards);
-      // No editor may be open (ADR 0008): with no target yet and exactly one
-      // board whose core is installed and whose FQBN is certain, that board
-      // becomes the target.
-      const sure = boards.filter((b) => b.fqbn && b.coreInstalled === true && !b.next?.startsWith("Ask"));
-      if (!state.target.fqbn && boards.length === 1 && sure.length === 1) {
-        setTarget(sure[0].port, sure[0].fqbn, "extension");
-      }
       return asTextResult({
         success: true,
         boards,
@@ -714,6 +733,43 @@ async function tetherAt(port) {
   return null;
 }
 
+/**
+ * The AI Tether on this port rejects the key in mcp-auth.json: no editor or
+ * agent can reach it (mcp-auth.json was deleted while it ran, and its build
+ * does not write it again). Stop it so this one takes over, unless it is busy
+ * or runs inside an agent's bridge (Claude Desktop), which only that agent
+ * may stop. True when it has exited.
+ */
+async function replaceUnreachable(port, other) {
+  if (other.busy || other.inProcess || !Number.isInteger(other.pid) || other.pid === process.pid) return false;
+  try {
+    const r = await fetch(`http://${HOST}:${port}/state`, {
+      headers: { "x-grease-auth": AUTH_KEY },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (r.status !== 401) return false;
+  } catch {
+    return false;
+  }
+  // eslint-disable-next-line no-console
+  console.log(`[Grease] AI Tether ${other.version} on port ${port} (pid ${other.pid}) rejects the key in mcp-auth.json, so nothing can reach it; it is stopped and this one takes over.`);
+  try {
+    process.kill(other.pid, "SIGTERM");
+  } catch (e) {
+    return e?.code === "ESRCH"; // gone already; EPERM: another user's process, not ours to stop
+  }
+  // Its shutdown waits at most 3 s for the serial session to close.
+  for (let i = 0; i < 24; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      process.kill(other.pid, 0);
+    } catch (e) {
+      if (e?.code === "ESRCH") return true;
+    }
+  }
+  return false;
+}
+
 async function main() {
   const app = createMcpExpressApp({
     host: HOST,
@@ -724,11 +780,16 @@ async function main() {
 
   // ── Idle exit: no request for IDLE_EXIT_MS and nothing running ─────────────
   // An open editor window polls /state every 500 ms, so AI Tether stays up
-  // while any editor with Grease is open. /health probes do not count.
+  // while any editor with Grease is open. Only a client with the key (or the
+  // Plotter page with its own) counts: a client with an out-of-date key
+  // (Grease 1.0.13's agent entries) must not keep an unreachable AI Tether
+  // alive. /health probes do not count.
   let lastRequestAt = Date.now();
   let requestsInFlight = 0;
   app.use((req, res, next) => {
     if (req.path === "/health") return next();
+    const plotterPage = req.path.startsWith("/plotter") && req.query.v === PLOTTER_PAGE_KEY;
+    if (!plotterPage && !keyOk(req.headers["x-grease-auth"])) return next();
     lastRequestAt = Date.now();
     requestsInFlight++;
     res.once("close", () => {
@@ -796,7 +857,7 @@ async function main() {
     setTimeout(() => void shutdown(), 50);
   });
   app.get("/state", (_req, res) =>
-    res.json({ ...agentView(), serial: serial.status() }),
+    res.json({ ...agentView(), serial: serial.status(), boot: BOOT_ID }),
   );
   app.get("/skill", (_req, res) => res.type("text/plain").send(SKILL_TEXT));
   app.get("/detect", async (_req, res) => {
@@ -851,22 +912,22 @@ async function main() {
     res.json({ ok: true, lines, serial: serial.status() });
   });
 
-  // The extension posts `auto: true` for its own automatic pick; that never
-  // overrides an agent's or the Developer's choice (several editor windows
-  // share one AI Tether), while a clear (port null) always applies.
+  // The extension posts `auto: true` for its own automatic pick; it does not
+  // override an agent's or the Developer's choice that names a board (several
+  // editor windows share one AI Tether), while a clear (port null) always
+  // applies. lib/targetRules.mjs has the rules. `kept`: the choice stayed, and
+  // the editor shows it instead of its own pick.
   app.post("/target", (req, res) => {
-    const { port, fqbn, auto, by, chipFix } = req.body ?? {};
-    const clearing = !port && !fqbn;
-    // chipFix: the board on the port is a different chip than the target builds for; that always applies.
-    if (chipFix && fromEditor(req)) {
-      setTarget(port ?? null, fqbn ?? null, "extension");
-      return res.json({ ok: true, target: state.target });
-    }
-    if (auto && state.targetBy !== "extension" && !clearing) {
-      return res.json({ ok: true, target: state.target, kept: state.targetBy });
-    }
-    setTarget(port ?? null, fqbn ?? null, by === "agent" || !fromEditor(req) ? "agent" : auto || clearing ? "extension" : "developer");
-    res.json({ ok: true, target: state.target });
+    const body = req.body ?? {};
+    const decision = decideTargetPost(state.target, state.targetBy, body, fromEditor(req));
+    if (decision.apply) setTarget(body.port ?? null, body.fqbn ?? null, decision.by);
+    res.json({
+      ok: true,
+      target: state.target,
+      targetBy: state.targetBy,
+      targetVersion: state.targetVersion,
+      ...(decision.apply ? {} : { kept: state.targetBy }),
+    });
   });
 
   app.post("/compile", async (req, res) => {
@@ -980,7 +1041,9 @@ async function main() {
 
   const httpServer = http.createServer(app);
   // First free port from FIRST_PORT up. A port held by another AI Tether
-  // means one already runs on this computer: leave, it serves everyone.
+  // means one already runs on this computer: leave, it serves everyone,
+  // unless nothing can reach it (replaceUnreachable).
+  let replacedOne = false;
   for (let p = FIRST_PORT; ; p++) {
     if (p >= FIRST_PORT + PORT_COUNT) {
       console.error(`[Grease] No free port in ${FIRST_PORT}-${FIRST_PORT + PORT_COUNT - 1}.`);
@@ -1000,6 +1063,11 @@ async function main() {
     }
     if (err.code !== "EADDRINUSE") throw err;
     const other = await tetherAt(p);
+    if (other && !replacedOne && (await replaceUnreachable(p, other))) {
+      replacedOne = true;
+      p--; // its port is free now: take it
+      continue;
+    }
     if (other) {
       // eslint-disable-next-line no-console
       console.log(`[Grease] AI Tether ${other.version} already runs on port ${p} (pid ${other.pid}); this one leaves.`);
@@ -1008,6 +1076,13 @@ async function main() {
     }
   }
   writeAuthStore();
+  // Editors and the bridge find AI Tether only through mcp-auth.json. If it is
+  // deleted while AI Tether runs (~/.grease removed for a clean reinstall), a
+  // new editor cannot use this one, and a new AI Tether leaves because the
+  // port is taken: nothing runs. Write it again; never over another's file.
+  setInterval(() => {
+    if (!fs.existsSync(_authStore)) writeAuthStore();
+  }, 2000).unref();
   // eslint-disable-next-line no-console
   console.log(`[Grease] AI Tether ${VERSION} (build ${BUILD}) ready · http://${HOST}:${PORT} · pid ${process.pid}${IN_PROCESS ? " · inside the bridge" : ""}`);
 

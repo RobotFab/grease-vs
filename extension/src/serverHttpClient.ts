@@ -55,21 +55,38 @@ export async function getHealth(): Promise<any> {
   return await res.json();
 }
 
+/** AI Tether's answer to POST /target. `kept`: it kept that chooser's target over an automatic pick. */
+export interface TargetReply {
+  ok: boolean;
+  target: { port: string | null; fqbn: string | null };
+  targetBy?: "extension" | "developer" | "agent";
+  targetVersion?: number;
+  kept?: "developer" | "agent";
+}
+
 /**
- * Push the user's chosen (port, fqbn) to the MCP server so AI tool calls like
- * `compileSketch` and `uploadSketch` know what hardware to talk to.
- * Swallows errors silently — the server may still be coming up.
- * `auto` marks the extension's own automatic pick, which AI Tether ignores
- * while an agent's `setTarget` choice is in force.
+ * Push the (port, fqbn) to AI Tether, the one target that compile and upload
+ * use for every window and agent. `auto` marks the extension's own automatic
+ * pick: AI Tether keeps an agent's or the Developer's choice over it while
+ * that choice names a board. `notABoard` is the target's port when this
+ * window listed it without a USB vendor ID (macOS's Bluetooth port): a choice
+ * there gives way. Returns AI Tether's answer, or null when it does not answer
+ * (it may still be coming up).
  */
 export async function syncTargetToServer(
   target: { port: string | null; fqbn: string | null } | null,
-  opts: { auto?: boolean; chipFix?: boolean } = {},
-): Promise<void> {
+  opts: { auto?: boolean; chipFix?: boolean; notABoard?: string } = {},
+): Promise<TargetReply | null> {
   try {
-    await postJson("/target", { port: target?.port ?? null, fqbn: target?.fqbn ?? null, auto: !!opts.auto, chipFix: !!opts.chipFix });
+    return await postJson<TargetReply>("/target", {
+      port: target?.port ?? null,
+      fqbn: target?.fqbn ?? null,
+      auto: !!opts.auto,
+      chipFix: !!opts.chipFix,
+      ...(opts.notABoard ? { notABoard: opts.notABoard } : {}),
+    });
   } catch {
-    /* server may not be ready */
+    return null;
   }
 }
 

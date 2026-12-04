@@ -14,6 +14,7 @@
 
 import * as vscode from "vscode";
 import { detectBoardCandidates, type BoardCandidate } from "./arduinoCli";
+import { isUsbCandidate } from "./targetRule";
 
 export interface Target {
   port: string | null;
@@ -102,6 +103,9 @@ function pickLabel(c: BoardCandidate): string {
 /**
  * Show the QuickPick board selector and persist the user's choice.
  *
+ * Only USB ports are offered (targetRule.ts): a pick of macOS's Bluetooth
+ * port or a desktop's COM1 would hold the target there for good.
+ *
  * When the user already has a board set we also offer a "Change port only"
  * shortcut — useful when reconnecting the same board to a different USB hub
  * gives it a new device path.
@@ -111,8 +115,12 @@ export async function promptForTarget(
   candidates: BoardCandidate[],
   currentTarget: Target | null,
 ): Promise<Target | null> {
-  if (candidates.length === 0) return null;
-  const items: (vscode.QuickPickItem & { target?: Target })[] = candidates.map((c) => {
+  const usb = candidates.filter(isUsbCandidate);
+  if (usb.length === 0) {
+    void vscode.window.showInformationMessage("Grease: No USB board found. Plug the board in with a data cable (not charge-only).");
+    return null;
+  }
+  const items: (vscode.QuickPickItem & { target?: Target })[] = usb.map((c) => {
     const fqbn = typeof c.fqbn === "string" ? c.fqbn : null;
     return {
       label: pickLabel(c),
@@ -122,11 +130,11 @@ export async function promptForTarget(
   });
   if (currentTarget?.fqbn) {
     items.push({ kind: vscode.QuickPickItemKind.Separator, label: "Change port only (keep current board)" });
-    for (const c of candidates) {
+    for (const port of new Set(usb.map((c) => c.port))) {
       items.push({
-        label: `$(plug) ${c.port}`,
+        label: `$(plug) ${port}`,
         description: `Keep board: ${currentTarget.fqbn}`,
-        target: { port: c.port, fqbn: currentTarget.fqbn },
+        target: { port, fqbn: currentTarget.fqbn },
       });
     }
   }

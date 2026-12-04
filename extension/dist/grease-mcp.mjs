@@ -34,6 +34,8 @@ import util from "node:util";
 const GREASE_EXT_DIR = path.join(os.homedir(), ".grease", "extension");
 const AUTH_FILE = path.join(GREASE_EXT_DIR, "mcp-auth.json");
 const TETHER_LOG = path.join(GREASE_EXT_DIR, "ai-tether.log");
+/** Present while the Developer has AI Tether turned off; editor windows do not start one then. */
+const OFF_FILE = path.join(GREASE_EXT_DIR, "tether-off");
 // First start may download arduino-cli's indexes in the background; the
 // port opens before that, so 15 s covers a slow disk.
 const START_WAIT_MS = 15_000;
@@ -47,7 +49,7 @@ const NOT_RUNNING =
   "What: reinstall Grease VS or the Grease .mcpb, then restart this agent.";
 
 /** Build stamp of the server.mjs beside this file; scripts/build.mjs writes it. */
-const BRIDGE_BUILD = Number("1794626889648");
+const BRIDGE_BUILD = Number("1796410430249");
 
 let port = null;
 let protocolVersion = null;
@@ -183,6 +185,12 @@ function startTether() {
   starting ??= (async () => {
     const server = serverPath();
     if (!server) return "no server.mjs beside the bridge";
+    // An agent asked for AI Tether: it is on again, and editor windows follow.
+    try {
+      fs.rmSync(OFF_FILE, { force: true });
+    } catch {
+      /* the windows stay off until the Developer starts AI Tether */
+    }
     const ready = async () => {
       const auth = readAuth();
       return Boolean(auth.key && auth.port && (await isTether(auth.port, auth.key)));

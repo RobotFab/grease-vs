@@ -13,7 +13,8 @@
     "watch": "node ./scripts/build.mjs --watch",
     "lint": "eslint .",
     "package": "npx @vscode/vsce package --allow-missing-repository",
-    "package:mcpb": "node ./scripts/pack-mcpb.mjs"
+    "package:mcpb": "node ./scripts/pack-mcpb.mjs",
+    "test": "esbuild src/targetRule.ts --bundle --format=esm --platform=node --outfile=out/test/targetRule.mjs --log-level=warning && node --test \"test/*.test.mjs\""
   },
   "keywords": [
     "arduino",

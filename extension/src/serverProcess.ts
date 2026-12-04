@@ -34,6 +34,29 @@ const GREASE_EXT_DIR = path.join(os.homedir(), ".grease", "extension");
 const AUTH_FILE = path.join(GREASE_EXT_DIR, "mcp-auth.json");
 /** AI Tether's stdout + stderr: it outlives the window, so no Output channel. */
 export const TETHER_LOG = path.join(GREASE_EXT_DIR, "ai-tether.log");
+/**
+ * Present while the Developer has AI Tether turned off (sidebar switch), for
+ * the whole computer: no editor window starts one. Start in any window, or an
+ * agent's request through the bridge, removes it.
+ */
+const OFF_FILE = path.join(GREASE_EXT_DIR, "tether-off");
+
+export function tetherTurnedOff(): boolean {
+  return fs.existsSync(OFF_FILE);
+}
+
+export function setTetherOff(off: boolean): void {
+  try {
+    if (off) {
+      fs.mkdirSync(GREASE_EXT_DIR, { recursive: true });
+      fs.writeFileSync(OFF_FILE, `${new Date().toISOString()}\n`);
+    } else {
+      fs.rmSync(OFF_FILE, { force: true });
+    }
+  } catch {
+    /* off stays per window when the file cannot be written */
+  }
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -45,6 +68,8 @@ interface Health {
   port: number;
   pid: number;
   busy: boolean;
+  /** Runs inside an agent's Grease bridge (Claude Desktop): only that agent can stop it. */
+  inProcess?: boolean;
 }
 
 /** /health of the AI Tether on this port, or null when none answers. */
@@ -64,6 +89,25 @@ function readAuth(): { key: string | null; port: number | null } {
     return { key: typeof j.key === "string" ? j.key : null, port: Number(j.port) || null };
   } catch {
     return { key: null, port: null };
+  }
+}
+
+/**
+ * An older build stays when replacing it would fail or cut off work: it is
+ * busy, runs inside an agent's bridge (its /shutdown answers 409), or holds a
+ * serial session. The bridge uses the same rule (grease-mcp.mjs).
+ */
+async function keepOlder(found: Health, key: string): Promise<boolean> {
+  if (found.busy || found.inProcess) return true;
+  try {
+    const res = await fetch(`http://127.0.0.1:${found.port}/state`, {
+      headers: editorHeaders(key),
+      signal: AbortSignal.timeout(1500),
+    });
+    const s: any = await res.json();
+    return !!s?.serial?.isOpen;
+  } catch {
+    return false;
   }
 }
 
@@ -126,8 +170,13 @@ export async function connectTether(
   const found = await running();
   if (found) {
     const key = readAuth().key;
-    if (key && (Number(found.build) >= Number(BUILD) || found.busy)) {
+    if (key && (Number(found.build) >= Number(BUILD) || (await keepOlder(found, key)))) {
       output.appendLine(`Using AI Tether ${found.version} on port ${found.port} (pid ${found.pid}), shared by this computer.`);
+      if (found.inProcess && Number(found.build) < Number(BUILD)) {
+        output.appendLine(
+          "This AI Tether is an older build running inside an agent's Grease bridge (Claude Desktop), so this window cannot replace it. Update Grease in Claude Desktop; until then the older build serves this window.",
+        );
+      }
       return handleFor(found.port, key, output);
     }
     if (key) {

@@ -57,6 +57,7 @@ import { addTools, detectAgents, installSkill, removeSkill, skillStatus } from "
 import { SKILL_TEXT } from "../server/lib/skill.mjs";
 import { installGrease } from "./greaseSetup";
 import { PORT_GONE_MS, PortGoneTimer } from "./portGone";
+import { choiceHolds, isUsbCandidate, onNonUsbPort, portToAttach } from "./targetRule";
 import { startSerialDiscovery } from "./serialDiscovery";
 import {
   boardMemoryKeys,
@@ -76,8 +77,8 @@ import {
   prepareSketchForBuild,
   type PreparedSketch,
 } from "./sketch";
-import { chipOf, editorHeaders, postCompile, postUpload, setAuthKey, setServerBaseUrl, signalIdle, signalThrust, syncTargetToServer } from "./serverHttpClient";
-import { connectTether, type ServerHandle } from "./serverProcess";
+import { chipOf, editorHeaders, postCompile, postUpload, setAuthKey, setServerBaseUrl, signalIdle, signalThrust, syncTargetToServer, type TargetReply } from "./serverHttpClient";
+import { connectTether, setTetherOff, tetherTurnedOff, type ServerHandle } from "./serverProcess";
 import { ExamplesPanel } from "./ui/examplesPanel";
 import { SerialMonitorPanel } from "./ui/serialMonitorPanel";
 import { SerialPlotterPanel } from "./ui/serialPlotterPanel";
@@ -161,8 +162,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Settles when arduino-cli is installed and its first run is done (or failed):
   // board scans wait for it instead of logging "not found" during the install.
   let cliReady: Promise<unknown> = Promise.resolve();
-  // Last agent setTarget the extension adopted (AI Tether's targetVersion).
-  let adoptedAgentTarget = -1;
+  // AI Tether's target as this window last showed it (its targetVersion), and
+  // which run of AI Tether that was: a new one starts with no target.
+  // null = not asked yet (undefined is an older AI Tether with no boot id).
+  let adoptedTargetVersion = -1;
+  let tetherBoot: string | null | undefined = null;
+  // The last board scan could not read an ESP32 chip (AI Tether down or busy).
+  let chipsMissed = false;
 
   // VS Code hands the Grease tools to Copilot through its own MCP API: no
   // config file, no bridge, no Node.js. Other editors use the bridge.
@@ -190,23 +196,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
   }
 
-  const startServer = async (): Promise<boolean> => {
+  // AI Tether is off for the whole computer while the Developer has it turned
+  // off (tetherTurnedOff: a file every window reads). Otherwise a start that
+  // failed is tried again every TETHER_RETRY_MS by the health check, and a
+  // lost connection is restarted at once.
+  let lastStartAt = 0;
+  let startFailedLogged = false;
+  let offLogged = false;
+  const TETHER_RETRY_MS = 15_000;
+
+  /** `byDeveloper`: the Developer asked for AI Tether, which turns it on again for every window. */
+  const startServer = async (byDeveloper = false): Promise<boolean> => {
+    if (byDeveloper) setTetherOff(false);
     if (serverProcess) return true;
+    if (tetherTurnedOff()) {
+      if (!offLogged) output.appendLine("AI Tether is turned off on this computer. Start it from the Grease sidebar.");
+      offLogged = true;
+      return false;
+    }
+    offLogged = false;
+    lastStartAt = Date.now();
     try {
       serverProcess = await connectTether(context, output, 3333, vscode.env.appName);
       setServerBaseUrl(`http://127.0.0.1:${serverProcess.port}`);
       setAuthKey(serverProcess.authKey);
       mcpDefinitionsChanged.fire();
+      if (startFailedLogged) output.appendLine("AI Tether is running now.");
+      startFailedLogged = false;
       return true;
     } catch (e) {
-      output.appendLine(
-        `Failed to start AI Tether: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      // Once per failure streak: the retries every 15 s stay quiet.
+      if (!startFailedLogged) {
+        output.appendLine(
+          `Failed to start AI Tether: ${e instanceof Error ? e.message : String(e)} Grease tries again every ${TETHER_RETRY_MS / 1000} s.`,
+        );
+      }
+      startFailedLogged = true;
       return false;
     }
   };
 
+  /** The Developer turned AI Tether off: for every window, until someone starts it. */
   const stopServer = async (): Promise<void> => {
+    setTetherOff(true);
     if (!serverProcess) return;
     await serverProcess.stop();
     serverProcess = null;
@@ -247,14 +279,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
      */
     chooseTarget: async (fqbn: string) => {
       const corePrefix = fqbn.split(":").slice(0, 2).join(":");
+      // Only a USB port can be the board's (targetRule.ts). With no board
+      // plugged in the FQBN is set with no port, and takes the port of the
+      // board when it is plugged in.
+      const usb = lastCandidates.filter((c) => isUsbCandidate(c) && typeof c.port === "string");
       const candidate =
-        lastCandidates.find(
-          (c) => c.fqbn?.startsWith(corePrefix + ":") && typeof c.port === "string",
-        ) ??
-        lastCandidates.find((c) => c.port === currentTarget?.port) ??
-        lastCandidates.find((c) => typeof c.port === "string") ??
+        usb.find((c) => c.fqbn?.startsWith(corePrefix + ":")) ??
+        usb.find((c) => c.port === currentTarget?.port) ??
+        usb[0] ??
         null;
-      const port = candidate?.port ?? currentTarget?.port ?? null;
+      const port = candidate?.port ?? null;
       const memCandidate = candidate ?? (port ? lastCandidates.find((c) => c.port === port) : null);
       const keysToSave = boardMemoryKeys(memCandidate ?? null);
       if (keysToSave.length > 0) {
@@ -275,7 +309,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       } else {
         setWarning(`${fqbn} — no port`);
         vscode.window.showInformationMessage(
-          `Grease: Board type set to ${fqbn}. Connect the board and use Recovery Upload.`,
+          `Grease: Board type set to ${fqbn}. Plug the board in and Grease takes its port; if no port appears, use Recovery Upload.`,
         );
       }
       refreshToolbarState();
@@ -289,7 +323,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await vscode.commands.executeCommand("arduinoMcp.recoveryUpload");
     },
     uploadFirmwareToTarget: async (fqbn: string) => {
-      const port = currentTarget?.port ?? lastCandidates[0]?.port ?? null;
+      const port = currentTarget?.port ?? lastCandidates.find(isUsbCandidate)?.port ?? null;
       if (!port) {
         vscode.window.showWarningMessage(
           "Grease: No port detected. Connect a board first.",
@@ -630,18 +664,66 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return cliPrep;
   };
 
+  /**
+   * Show AI Tether's target in this window: compile and upload use that one,
+   * for every window and agent (ADR 0008). A target on a port the last scan
+   * did not list, or listed without a USB vendor ID, gets a scan: PortGoneTimer
+   * clears an unplugged board, and the automatic pick replaces a choice that
+   * names no board (targetRule.ts).
+   */
+  const adoptTarget = async (
+    t: { port?: string | null; fqbn?: string | null } | null | undefined,
+    by: string | undefined,
+  ): Promise<void> => {
+    const port = t?.port ?? null;
+    const fqbn = t?.fqbn ?? null;
+    const next: Target | null = port || fqbn ? { port, fqbn, userChosen: by === "agent" || by === "developer" } : null;
+    if (
+      (next?.port ?? null) === (currentTarget?.port ?? null) &&
+      (next?.fqbn ?? null) === (currentTarget?.fqbn ?? null) &&
+      !!next?.userChosen === !!currentTarget?.userChosen
+    ) {
+      return;
+    }
+    currentTarget = next;
+    await saveTarget(context, currentTarget);
+    if (next) {
+      setOk(next);
+      const who = by === "agent" ? "Agent chose" : by === "developer" ? "Developer chose" : "AI Tether picked";
+      output.appendLine(`[Grease] ${who} ${fqbn ?? "unknown board"} @ ${port ?? "no port"}.`);
+    } else {
+      setWarning(lastCandidates.some(isUsbCandidate) ? "Select board/port" : "No board connected");
+    }
+    refreshToolbarState();
+    if (port && (!lastPorts.has(port) || onNonUsbPort(next, lastCandidates)) && !lastServerState?.uploading) {
+      void reconcileTarget();
+    }
+  };
+
+  /** AI Tether kept an agent's or the Developer's choice over this window's automatic pick: show that one. */
+  const adoptIfKept = async (reply: TargetReply | null): Promise<void> => {
+    if (reply?.kept) await adoptTarget(reply.target, reply.targetBy ?? reply.kept);
+  };
+
   /** Hit `/state` and update the toolbar's health indicator. */
   const checkServerHealth = async (verbose = false): Promise<void> => {
     if (!serverProcess) {
       serverHealthy = false;
       toolbar.setBubble("idle");
       refreshToolbarState();
-      return;
+      // The start failed, or the connection was lost: try again (at most every
+      // TETHER_RETRY_MS), unless the Developer turned AI Tether off.
+      if (Date.now() - lastStartAt < TETHER_RETRY_MS) return;
+      if (!(await startServer())) return;
+      refreshToolbarState();
     }
+    if (!serverProcess) return;
     try {
       const res = await fetch(`http://127.0.0.1:${serverProcess.port}/state`, {
         headers: editorHeaders(serverProcess.authKey),
       });
+      // Another AI Tether holds the port now, with another key.
+      if (res.status === 401) throw new Error("it rejects this window's key");
       const s: any = await res.json();
       const ok = !!s.target;
       serverHealthy = ok;
@@ -657,20 +739,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         if (!s.uploading) void reconcileTarget();
       }
 
-      // An agent (setTarget) or the Developer in another window chose the
-      // board: adopt it as the Developer's choice, so the automatic pick in
-      // reconcileTarget leaves it alone.
-      if (
-        (s.targetBy === "agent" || s.targetBy === "developer") &&
-        typeof s.targetVersion === "number" &&
-        s.targetVersion !== adoptedAgentTarget
-      ) {
-        adoptedAgentTarget = s.targetVersion;
-        if (s.target?.fqbn) {
-          currentTarget = { port: s.target.port ?? null, fqbn: s.target.fqbn, userChosen: true };
-          await saveTarget(context, currentTarget);
-          setOk(currentTarget);
-          output.appendLine(`[Grease] ${s.targetBy === "agent" ? "Agent" : "Developer"} chose ${s.target.fqbn} @ ${s.target.port ?? "no port"}.`);
+      // AI Tether's target changed, whoever changed it (an agent's setTarget,
+      // the Developer in another window, detectBoards, another window's
+      // automatic pick): show it here. A choice keeps the automatic pick in
+      // reconcileTarget away while it names a board.
+      if (typeof s.targetVersion === "number") {
+        if (s.boot !== tetherBoot) {
+          // First answer from this AI Tether, or it restarted. A new one has
+          // no target: give it this window's.
+          tetherBoot = s.boot;
+          adoptedTargetVersion = s.targetVersion;
+          const empty = !s.target?.port && !s.target?.fqbn;
+          if (empty && currentTarget && (currentTarget.port || currentTarget.fqbn)) {
+            const reply = await syncTargetToServer(currentTarget, { auto: !currentTarget.userChosen });
+            if (typeof reply?.targetVersion === "number") adoptedTargetVersion = reply.targetVersion;
+          } else {
+            await adoptTarget(s.target, s.targetBy);
+          }
+          // The last scan ran without AI Tether, so no ESP32 chip was read and
+          // board memory may have named the wrong chip: scan again with it.
+          if (chipsMissed && !s.uploading) void reconcileTarget();
+        } else if (s.targetVersion !== adoptedTargetVersion) {
+          adoptedTargetVersion = s.targetVersion;
+          await adoptTarget(s.target, s.targetBy);
         }
       }
 
@@ -686,15 +777,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         output.appendLine(`Server status: ${ok ? "running and healthy" : "running but unhealthy"}`);
       }
     } catch (e) {
+      // Restart first: drop the lost connection, and the next check (500 ms)
+      // connects again. connectTether reuses an AI Tether that answers, or
+      // starts one; a new one replaces an AI Tether nothing can reach. A
+      // connection made less than TETHER_RETRY_MS ago waits out the rest.
       serverHealthy = false;
+      sawServerProblem = false;
       toolbar.setBubble("idle");
-      if (!sawServerProblem) output.appendLine("Problem with AI Tether: it does not answer.");
-      if (verbose) {
-        output.appendLine(
-          `Server health check failed: ${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-      sawServerProblem = true;
+      output.appendLine(
+        `AI Tether on port ${serverProcess?.port} does not answer (${e instanceof Error ? e.message : String(e)}): connecting again.`,
+      );
+      serverProcess = null;
     }
     refreshToolbarState();
   };
@@ -781,12 +874,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // One USB ID for many ESP32 chips (303a:1001 is every C3/C6/S3): AI Tether
     // reads the chip once per board, and that chip's FQBN replaces the guesses.
     const chips = new Map<string, { chip: string; mcu: string | null }>();
+    chipsMissed = false;
     for (const port of new Set(lastCandidates.map((c) => c.port))) {
       const onPort = lastCandidates.filter((c) => c.port === port);
       const c = onPort[0];
       const usbId = c.vid && c.pid ? `${String(c.vid).replace(/^0x/i, "")}:${String(c.pid).replace(/^0x/i, "")}`.toLowerCase() : "";
       if (!canProbe(usbId) || (onPort.length === 1 && c.fqbn)) continue;
       const probe = await chipOf({ port, usbId, serialNumber: c.serialNumber ?? null });
+      if (!probe) chipsMissed = true; // AI Tether down, or it skipped a busy port
       if (!probe?.chip) continue;
       chips.set(port, { chip: probe.chip, mcu: probe.mcu });
       const named = { ...c, name: `${probe.chip} (chip read over USB)`, fqbn: probe.fqbn ?? undefined };
@@ -858,7 +953,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
     // Only USB ports can be boards: macOS always lists /dev/cu.debug-console and
     // Bluetooth ports, Windows desktops a legacy COM1, all without a USB VID.
-    const portsOnly = deduped.filter((c) => !c.fqbn && typeof c.port === "string" && !!c.vid);
+    const portsOnly = deduped.filter((c) => !c.fqbn && typeof c.port === "string" && isUsbCandidate(c));
+    // A board chosen with no board behind its port (nothing was plugged in,
+    // or the port is not a USB port) takes the port of the one USB board
+    // plugged in. The chip check below fixes an FQBN built for another chip.
+    const attach = portToAttach(currentTarget, deduped);
+    if (attach && currentTarget?.fqbn) {
+      const was = currentTarget;
+      currentTarget = { port: attach, fqbn: was.fqbn, userChosen: true };
+      output.appendLine(`[Grease] ${was.fqbn} takes ${attach}, the board plugged in${was.port ? ` (${was.port} is not a USB board)` : ""}.`);
+      await saveTarget(context, currentTarget);
+      await adoptIfKept(await syncTargetToServer(currentTarget, { auto: true, notABoard: was.port ?? undefined }));
+    }
     // The target must build for the chip on its port, whoever chose it: the
     // board on that port is not the one the target was chosen for.
     const chipHere = currentTarget?.port ? chips.get(currentTarget.port) : undefined;
@@ -876,9 +982,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await syncTargetToServer(currentTarget, { chipFix: true });
       }
     }
-    if (!currentTarget?.userChosen && candidatesWithFqbn.length === 1) {
+    // A choice keeps the automatic pick away only while it names a board
+    // (targetRule.ts): one with no FQBN, or on a port with no USB vendor ID
+    // (macOS's Bluetooth port, a desktop's COM1), gives way to the board
+    // plugged in. AI Tether is told that port (`notABoard`), so it gives way too.
+    const holds = choiceHolds(currentTarget, deduped);
+    const notABoard = currentTarget?.port && onNonUsbPort(currentTarget, deduped) ? currentTarget.port : undefined;
+    if (!holds && candidatesWithFqbn.length === 1) {
       const only = candidatesWithFqbn[0];
       const remembered = only.fromMemory;
+      if (currentTarget?.userChosen && (currentTarget.port !== only.port || currentTarget.fqbn !== only.fqbn)) {
+        output.appendLine(
+          `[Grease] The chosen ${currentTarget.fqbn ?? "port"} @ ${currentTarget.port ?? "no port"} names no board: ${only.fqbn} @ ${only.port} takes over.`,
+        );
+      }
       currentTarget = { port: only.port, fqbn: only.fqbn!, userChosen: false };
       if (remembered) {
         const logKey2 = `auto:${only.fqbn}:${only.port}`;
@@ -888,16 +1005,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
       }
       await saveTarget(context, currentTarget);
-      await syncTargetToServer(currentTarget, { auto: true });
+      await adoptIfKept(await syncTargetToServer(currentTarget, { auto: true, notABoard }));
     } else if (
-      !currentTarget?.userChosen &&
+      !holds &&
       candidatesWithFqbn.length === 0 &&
       portsOnly.length === 1
     ) {
       const onlyPort = portsOnly[0];
       currentTarget = { port: onlyPort.port, fqbn: null };
       await saveTarget(context, currentTarget);
-      await syncTargetToServer(currentTarget, { auto: true });
+      await adoptIfKept(await syncTargetToServer(currentTarget, { auto: true, notABoard }));
     }
     if (!currentTarget) {
       if (!deduped.some((c) => !!c.vid)) {
@@ -1300,7 +1417,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("arduinoMcp.refreshServer", async () => {
       output.show(true);
       if (!serverProcess) {
-        await startServer();
+        await startServer(true);
         await delay(1000);
         await checkServerHealth(true);
         return;
@@ -1308,7 +1425,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (serverProcess && !serverHealthy) {
         await stopServer();
         await delay(1000);
-        await startServer();
+        await startServer(true);
         await delay(1000);
         await checkServerHealth(true);
         return;
@@ -1322,7 +1439,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     /** `arduinoMcp.startServer` — explicit start. */
     vscode.commands.registerCommand("arduinoMcp.startServer", async () => {
       output.show(true);
-      const ok = await startServer();
+      const ok = await startServer(true);
       if (ok) {
         await checkServerHealth(true);
         output.appendLine("Server start command completed.");
@@ -1343,7 +1460,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (serverProcess) {
         await stopServer();
       } else {
-        await startServer();
+        await startServer(true);
         await checkServerHealth(true);
       }
       refreshToolbarState();
@@ -1473,7 +1590,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
      */
     vscode.commands.registerCommand("arduinoMcp.openSerialMonitor", async () => {
       output.show(true);
-      const defaultPort = currentTarget?.port ?? lastCandidates[0]?.port ?? null;
+      const defaultPort = currentTarget?.port ?? lastCandidates.find(isUsbCandidate)?.port ?? null;
       await serialMonitorPanel.start(defaultPort, 9600);
       output.appendLine(
         `Type "baud=X" to set a new baud rate, or try any of the following commands: 'send="Hello World"', "clear", "disconnect", or "connect". Transmitting from ${defaultPort ?? "(unknown port)"} below:`,
@@ -1506,7 +1623,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
      */
     vscode.commands.registerCommand("arduinoMcp.openSerialPlotter", async () => {
       output.show(true);
-      const defaultPort = currentTarget?.port ?? lastCandidates[0]?.port ?? null;
+      const defaultPort = currentTarget?.port ?? lastCandidates.find(isUsbCandidate)?.port ?? null;
       if (serialMonitorPanel.isConnected) {
         await serialMonitorPanel.stop();
         output.appendLine("Serial disconnected (Plotter opened).");
