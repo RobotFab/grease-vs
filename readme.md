@@ -54,6 +54,13 @@ The extension source is in [`extension/`](extension/).
 - Picks the board by itself when exactly one known board is connected, the Romi 32U4 and RP2350B boards included, without asking the Arduino cloud.
 - Sidebar: Compile, Upload, Serial, Plotter, Examples, Managers and Help.
 
+### 2.0.1 — Changes
+- **AI Tether recovers by itself.** Deleting `~/.grease` while AI Tether ran used to leave the sidebar on "stopped" until the process was killed by hand. Now `mcp-auth.json` is written again within 2 s, a new AI Tether replaces one that rejects the key, and the editor reconnects at once.
+- **Idle exit counts Grease clients only.** Old 1.0.13 `arduino-grease` agent entries with a stale key kept AI Tether running. Grease removes those entries on start and keeps a `.grease-backup` copy beside each file.
+- **Stop turns AI Tether off on the whole computer.** Start in any window, or an agent's request, turns it on again.
+- **USB boards only.** The board picker and the automatic pick skip non-USB ports (debug-console, Bluetooth, COM1). Serial Monitor and Plotter open the target port, else the first USB port.
+- **Claude Desktop with the 2.0.0 bundle:** editors share its AI Tether instead of showing "stopped". Install the 2.0.1 `.mcpb` to update it.
+
 ### 2.0.0 — Changes
 - **Renamed Grease VS.** The extension ID stays `RobotFab.arduino-grease`, so updates and links keep working.
 - **Help panel** replaces the AI Prompt tab: setup checks, AI Tether, the agents found on your computer, and the skill. There is no prompt to paste.
@@ -81,7 +88,7 @@ npm run build
 npx @vscode/vsce package --allow-missing-repository
 ```
 
-2. Install the generated `arduino-grease-2.0.0.vsix` from your IDE's extension installer (VS Code/Cursor/Antigravity/Other VS-based IDEs).
+2. Install the generated `arduino-grease-2.0.1.vsix` from your IDE's extension installer (VS Code/Cursor/Antigravity/Other VS-based IDEs).
 
 ### Earlier versions
 

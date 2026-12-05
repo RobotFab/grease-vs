@@ -2,9 +2,9 @@
   "name": "arduino-grease",
   "displayName": "Grease VS (formerly Arduino Grease)",
   "publisher": "RobotFab",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Formerly Arduino Grease. Lets AI agents (Claude, Codex, Copilot) compile, upload, read serial and plot for ESP32, RP2350/RP2040, nRF52840 and Arduino boards through arduino-cli, offline except for board and library installs.",
-  "releaseNotes": "2.0.0: renamed Grease VS (same ID, same links). arduino-cli runs without a shell on every OS, offline except for marked board and library installs, with per-step time limits. GitHub library install fixed. Romi 32U4 and RP2350 boards recognized without the cloud.",
+  "releaseNotes": "2.0.1: AI Tether recovers by itself when ~/.grease is deleted while it runs or an unreachable AI Tether holds the port. Stop turns AI Tether off on the whole computer. The board picker, Serial Monitor and Plotter use USB ports only. Out-of-date 1.0.13 agent entries are removed. 2.0.0: renamed Grease VS (same ID, same links).",
   "main": "dist/extension.js",
   "icon": "icon.png",
   "scripts": {

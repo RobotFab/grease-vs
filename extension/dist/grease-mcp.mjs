@@ -49,7 +49,7 @@ const NOT_RUNNING =
   "What: reinstall Grease VS or the Grease .mcpb, then restart this agent.";
 
 /** Build stamp of the server.mjs beside this file; scripts/build.mjs writes it. */
-const BRIDGE_BUILD = Number("1796410430249");
+const BRIDGE_BUILD = Number("1796502589084");
 
 let port = null;
 let protocolVersion = null;
